@@ -101,6 +101,71 @@ If you use generative AI to assist with your contribution, all the following are
 * You disclose AI agents usage. Include a note in the PR description indicating the usage of AI agents for generating complete solutions from a prompt (i.e. you do not need to mention a simple AI autocomplete). This helps reviewers calibrate their review.
 * You ensure licensing compliance. All generated code must be released under the Apache License, Version 2.0, the same license as the Infinispan Operator. You are responsible for verifying that the tools you use do not introduce additional licensing restrictions.
 
+## Logging Conventions
+
+The operator uses `logr.Logger` from controller-runtime. Follow these conventions for consistent, useful logs.
+
+### Logger source
+
+In `Reconcile` methods and anything called from them, always use `log.FromContext(ctx)`:
+
+```go
+import "sigs.k8s.io/controller-runtime/pkg/log"
+
+func (r *FooReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+    logger := log.FromContext(ctx)
+}
+```
+
+The context logger already includes `namespace`, `name`, `controller`, and `reconcileID` — never add these manually. Pipeline handlers use `ctx.Log()`.
+
+Use `r.setupLog` only in `SetupWithManager` (setup-time logging).
+
+### Log levels
+
+| Level | Use for | Example |
+|-------|---------|---------|
+| `Error(err, msg)` | Real errors requiring attention, always with a non-nil `error` | `logger.Error(err, "Failed to create StatefulSet")` |
+| `Info` / `V(0)` | Production-visible **lifecycle milestones**: cluster coming up/down, upgrades, graceful shutdown, deployment progress | `logger.Info("Created StatefulSet", "statefulSet", name)` |
+| `V(1)` | Development diagnostics: routine child-resource create/update/delete, lifecycle, lookups, no-op paths, waiting messages | `logger.V(1).Info("Waiting for cluster to form")` |
+| `V(2)` | Deep debugging: raw configs, unconditional per-reconcile snapshots, per-pod iteration details | `logger.V(2).Info("Remote store configuration", "config", cfg)` |
+
+This project deliberately uses a **compressed `V(0)`/`V(1)`/`V(2)` scale**. Kubernetes and controller-runtime use a wider `V(0)`–`V(5)` convention (controller-runtime logs reconcile lifecycle at `V(5)`), so `V(2)` here is our deepest level and maps onto what the wider ecosystem would spread across `V(2)`–`V(5)`. Do not introduce `V(3)` or higher.
+
+**V(0) vs V(1) for resource mutations.** Routine child-resource CRUD (Services, Secrets, ConfigMaps, RBAC, ServiceMonitor, …) is logged **automatically at V(1)** by the central `Resources()` layer as `Created/Updated/Deleted resource` with `kind` + `resource` fields — do not add your own log for these. Reserve **V(0)** for the handful of lifecycle milestones a production admin should see (the primary StatefulSet, rollout progress, well-formed, upgrade steps). When a call site needs its own more descriptive milestone message, pass `pipeline.SkipLog` to the `Resources()` call to suppress the generic V(1) line and avoid double-logging.
+
+**Avoid unconditional and no-op logs at V(0)/V(1).** A log that fires every reconcile regardless of state (e.g. logging "Updated X" when `CreateOrUpdate` returned `OperationResultNone`) is noise — guard it on the actual result/change, or drop it to V(2).
+
+### Field keys
+
+Keys you add must be **lowercase camelCase**: `"pod"`, `"statefulSet"`, `"memoryLimit"`. Never dotted (`"Pod.Name"`), spaced (`"Secret Name"`), or capitalized (`"Namespace"`).
+
+Exception — **framework-injected fields**. controller-runtime's default logger adds the reconcile target as a field keyed by its *Kind* with a `NamespacedName`-style value (e.g. `"Infinispan": {"name":"x","namespace":"y"}`), alongside flat `namespace`/`name`. That capitalized Kind key is controller-runtime's own convention; it is expected and not something we rename. The lowercase-camelCase rule governs the keys **we** add.
+
+### Console vs JSON output
+
+The log format is selected by `INFINISPAN_OPERATOR_LOG_FORMAT` (`console` by default, `json` for production). To keep **console** output readable, a wrapping encoder (`consoleFieldTrimmer` in `log_encoder.go`) drops context fields that are redundant for a human at a terminal — `controllerGroup`, `controllerKind`, and the reconcile-target reference keyed by its Kind (e.g. `"Infinispan": {name, namespace}`, which duplicates the flat `namespace`/`name`) — and truncates `reconcileID` to its first segment.
+
+**`json` output is never trimmed** — it carries the full field set for log aggregators. So don't rely on a field's absence in console output, and don't remove the context fields at the source (they're needed in JSON); the trimming is a console-only presentation concern.
+
+### Message format
+
+- No `fmt.Sprintf` — use structured key-value pairs instead
+- No decorative delimiters (`"+++++"`, `"-----"`)
+- Messages describe what happened, not Go expressions
+- Capitalize the first word (sentence case), e.g. `"Created StatefulSet"`, `"Infinispan cluster is well-formed"`. This matches the existing messages and the surrounding Kubernetes/controller-runtime ecosystem
+- No trailing periods or exclamation marks
+
+### Either log or return an error, never both
+
+If an error is returned (or requeued), controller-runtime logs it. Adding `log.Error` before returning causes double-logging. Pick one:
+- **Return the error** (preferred) — wrap with `fmt.Errorf` for context
+- **Log and handle** — log the error, then recover or return nil
+
+### WithName
+
+Use lowercase camelCase: `WithName("gossipRouter")`, not `WithName("GossipRouter")`.
+
 ## Submit
 
 * Push your changes to a topic branch in your fork of the repository.

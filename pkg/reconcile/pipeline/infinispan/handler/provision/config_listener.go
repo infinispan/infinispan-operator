@@ -32,8 +32,7 @@ func ConfigListener(i *ispnv1.Infinispan, ctx pipeline.Context) {
 	} else {
 		// If env not explicitly set, use the Operator image
 		if image, err := kube.GetOperatorImage(ctx.Ctx(), ctx.Kubernetes().Client); err != nil {
-			ctx.Log().Error(err, "unable to create ConfigListener deployment")
-			ctx.Requeue(err)
+			ctx.Requeue(fmt.Errorf("unable to create ConfigListener deployment: %w", err))
 			return
 		} else {
 			configListenerImage = image
@@ -334,9 +333,9 @@ func ScaleConfigListener(replicas int32, i *ispnv1.Infinispan, ctx pipeline.Cont
 	})
 
 	if err != nil {
-		ctx.Log().Error(err, "unable to scale ConfigListener Deployment")
+		return fmt.Errorf("unable to scale ConfigListener deployment: %w", err)
 	}
-	return err
+	return nil
 }
 
 func UpdateConfigListenerDeployment(i *ispnv1.Infinispan, ctx pipeline.Context, mutate func(deployment *appsv1.Deployment)) error {
@@ -353,6 +352,9 @@ func UpdateConfigListenerDeployment(i *ispnv1.Infinispan, ctx pipeline.Context, 
 		}
 		mutate(deployment)
 		return nil
-	})
+	}, pipeline.SkipLog)
+	if err == nil {
+		ctx.Log().Info("Created ConfigListener deployment")
+	}
 	return err
 }

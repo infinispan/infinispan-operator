@@ -207,6 +207,9 @@ func (c *contextImpl) UpdateInfinispan(updateFn func()) error {
 		updateFn()
 		return nil
 	}
-	_, err := c.Resources().CreateOrPatch(i, false, mutateFn, pipeline.RetryOnErr, pipeline.IgnoreNotFound)
+	// SkipLog: the Infinispan CR is the reconcile target, not a child resource the Operator manages, and its
+	// status/condition writes churn frequently during reconciliation. The generic "Updated resource" line adds no
+	// value here - the handler-specific logs (e.g. "Set status replicas") already describe what changed.
+	_, err := c.Resources().CreateOrPatch(i, false, mutateFn, pipeline.RetryOnErr, pipeline.IgnoreNotFound, pipeline.SkipLog)
 	return err
 }

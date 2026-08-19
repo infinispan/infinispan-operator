@@ -16,7 +16,7 @@ func UserAuthenticationSecret(i *ispnv1.Infinispan, ctx pipeline.Context) {
 	secret := &corev1.Secret{}
 	if err := ctx.Resources().Load(i.GetSecretName(), secret); err != nil {
 		if !i.IsGeneratedSecret() {
-			ctx.Requeue(fmt.Errorf("unable to load user credential secret: %w", err))
+			ctx.Requeue(fmt.Errorf("load user credential secret: %w", err))
 		}
 		return
 	}
@@ -111,7 +111,7 @@ func IdentitiesBatch(i *ispnv1.Infinispan, ctx pipeline.Context) {
 	// Define admin identities on the server
 	batch, err := security.IdentitiesCliFileFromSecret(configFiles.AdminIdentities.IdentitiesFile, "admin", "cli-admin-users.properties", "cli-admin-groups.properties")
 	if err != nil {
-		ctx.Requeue(fmt.Errorf("unable to read admin credentials: %w", err))
+		ctx.Requeue(fmt.Errorf("read admin credentials: %w", err))
 		return
 	}
 
@@ -119,7 +119,7 @@ func IdentitiesBatch(i *ispnv1.Infinispan, ctx pipeline.Context) {
 	if i.IsAuthenticationEnabled() {
 		usersCliBatch, err := security.IdentitiesCliFileFromSecret(configFiles.UserIdentities, "default", "cli-users.properties", "cli-groups.properties")
 		if err != nil {
-			ctx.Requeue(fmt.Errorf("unable to read user credentials: %w", err))
+			ctx.Requeue(fmt.Errorf("read user credentials: %w", err))
 			return
 		}
 		batch += usersCliBatch
