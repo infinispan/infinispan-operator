@@ -16,7 +16,7 @@ import (
 
 func GossipRouter(i *ispnv1.Infinispan, ctx pipeline.Context) {
 	r := ctx.Resources()
-	log := ctx.Log().WithName("GossipRouter")
+	log := ctx.Log().WithName("gossipRouter")
 
 	if !i.HasSites() {
 		_ = ctx.Resources().Delete(i.GetGossipRouterDeploymentName(), &appsv1.Deployment{}, pipeline.RetryOnErr)
@@ -203,18 +203,16 @@ func GossipRouter(i *ispnv1.Infinispan, ctx pipeline.Context) {
 		return nil
 	}
 
-	result, err := r.CreateOrUpdate(router, true, mutateFn, pipeline.RetryOnErr)
+	result, err := r.CreateOrUpdate(router, true, mutateFn, pipeline.RetryOnErr, pipeline.SkipLog)
 	if err != nil {
-		log.Error(err, "Failed to configure Cross-Site Deployment")
 		return
 	}
 	if result != pipeline.OperationResultNone {
-		log.Info(fmt.Sprintf("Cross-site deployment '%s' %s", router.Name, string(result)))
+		log.Info("Cross-site deployment reconciled", "deployment", router.Name, "result", string(result))
 	}
 
 	pods := &corev1.PodList{}
 	if err := r.List(i.GossipRouterPodSelectorLabels(), pods, pipeline.RetryOnErr); err != nil {
-		log.Error(err, "Failed to fetch Gossip Router pod")
 		return
 	}
 

@@ -22,9 +22,7 @@ func ServiceMonitor(i *iv1.Infinispan, ctx pipeline.Context) {
 	}
 
 	if !i.IsServiceMonitorEnabled() {
-		if err := ctx.Resources().Delete(i.GetServiceMonitorName(), &monitoringv1.ServiceMonitor{}, pipeline.IgnoreNotFound, pipeline.RetryOnErr); err != nil {
-			return
-		}
+		_ = ctx.Resources().Delete(i.GetServiceMonitorName(), &monitoringv1.ServiceMonitor{}, pipeline.IgnoreNotFound, pipeline.RetryOnErr)
 		return
 	}
 

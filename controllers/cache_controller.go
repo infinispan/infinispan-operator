@@ -30,13 +30,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // CacheReconciler reconciles a Cache object
 type CacheReconciler struct {
 	client.Client
-	log            logr.Logger
 	scheme         *runtime.Scheme
 	kubernetes     *kube.Kubernetes
 	eventRec       record.EventRecorder
@@ -58,13 +58,14 @@ type cacheRequest struct {
 	cache      *v2alpha1.Cache
 	infinispan *v1.Infinispan
 	ispnClient api.Infinispan
-	reqLogger  logr.Logger
+	logger     logr.Logger
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *CacheReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) (err error) {
+	setupLog := ctrl.Log.WithName("controllers").WithName("cache")
+
 	r.Client = mgr.GetClient()
-	r.log = ctrl.Log.WithName("controllers").WithName("Cache")
 	r.scheme = mgr.GetScheme()
 	r.kubernetes = kube.NewKubernetesFromController(mgr)
 	r.eventRec = mgr.GetEventRecorderFor("cache-controller")
@@ -94,7 +95,7 @@ func (r *CacheReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager
 				var requests []reconcile.Request
 				cacheList := &v2alpha1.CacheList{}
 				if err := r.kubernetes.ResourcesListByField(a.GetNamespace(), "spec.clusterName", a.GetName(), cacheList, watchCtx); err != nil {
-					r.log.Error(err, "watches failed to list Cache CRs")
+					setupLog.Error(err, "watches failed to list Cache CRs")
 				}
 
 				for _, item := range cacheList.Items {
@@ -116,7 +117,7 @@ func (r *CacheReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager
 				var requests []reconcile.Request
 				cacheList := &v2alpha1.CacheList{}
 				if err := r.List(watchCtx, cacheList, &client.ListOptions{Namespace: a.GetNamespace()}); err != nil {
-					r.log.Error(err, "watches failed to list Cache CRs")
+					setupLog.Error(err, "watches failed to list Cache CRs")
 					return nil
 				}
 
@@ -134,15 +135,13 @@ func (r *CacheReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager
 // +kubebuilder:rbac:groups=infinispan.org,namespace=infinispan-operator-system,resources=caches;caches/status;caches/finalizers,verbs=get;list;watch;create;update;patch;delete
 
 func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
-	reqLogger := r.log.WithValues("Request.Namespace", request.Namespace, "Request.Name", request.Name)
-	reqLogger.Info("+++++ Reconciling Cache.")
-	defer reqLogger.Info("----- End Reconciling Cache.")
+	logger := log.FromContext(ctx)
 
 	// Fetch the Cache instance
 	instance := &v2alpha1.Cache{}
 	if err := r.Get(ctx, request.NamespacedName, instance); err != nil {
 		if errors.IsNotFound(err) {
-			reqLogger.Info("Cache resource not found. Ignoring it since cache deletion is not supported")
+			// Requested Cache does not exist. Nothing to do.
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -154,42 +153,41 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 		ctx:             ctx,
 		cache:           instance,
 		infinispan:      infinispan,
-		reqLogger:       reqLogger,
+		logger:          logger,
 	}
 
+	// Cache has been removed from the cluster and ConfigListener marked the Schema CR for removal
 	if cache.markedForDeletion() {
-		reqLogger.Info("Cache CR marked for deletion. Attempting to remove.")
-		// The ConfigListener has marked this resource for deletion
-		// Remove finalizer and delete CR. No need to update the server as the cache has already been removed
+		logger.V(1).Info("Removing Cache CR marked for deletion by ConfigListener")
 		if err := cache.removeFinalizer(); err != nil {
 			if errors.IsNotFound(err) {
-				reqLogger.Info("Unable to remove Finalizer as Cache CR not found.")
+				logger.V(1).Info("Cache CR already removed")
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
 		}
 		if err := cache.kubernetes.Client.Delete(ctx, instance); err != nil {
 			if errors.IsNotFound(err) {
-				reqLogger.Info("Cache CR does not exist, nothing todo.")
+				logger.V(1).Info("Cache CR already removed")
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
 		}
-		reqLogger.Info("Cache CR Removed.")
+		logger.Info("Removed Cache CR")
 		return ctrl.Result{}, nil
 	}
 
 	crDeleted := instance.GetDeletionTimestamp() != nil
 
 	if !crDeleted {
-		if paused, err := HandleReconciliationPause(ctx, instance, r.Client, r.eventRec, reqLogger); err != nil || paused {
+		if paused, err := HandleReconciliationPause(ctx, instance, r.Client, r.eventRec, logger); err != nil || paused {
 			return ctrl.Result{}, err
 		}
 	}
 
 	// Add the "retain" update strategy for Cache CRs created with an older Operator version
 	if !crDeleted && (instance.Spec.Updates == nil || instance.Spec.Updates.Strategy == "") {
-		reqLogger.Info("Cache CR created with older operator version, adding update strategy to maintain previous controller behaviour", "strategy", v2alpha1.CacheUpdateRetain)
+		logger.Info("Adding update strategy", "strategy", v2alpha1.CacheUpdateRetain)
 		return ctrl.Result{Requeue: true}, cache.update(func() error {
 			instance.Spec.Updates = &v2alpha1.CacheUpdateSpec{
 				Strategy: v2alpha1.CacheUpdateRetain,
@@ -201,14 +199,14 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 	// Fetch the Infinispan cluster
 	if err := r.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: instance.Spec.ClusterName}, infinispan); err != nil {
 		if errors.IsNotFound(err) {
-			reqLogger.Error(err, fmt.Sprintf("Infinispan cluster %s not found", instance.Spec.ClusterName))
+			logger.V(1).Info("Infinispan not found", "cluster", infinispan.Name)
+			// Target cluster does not exist, remove the finalizer preventing schema removal and set the ready condition to false
 			if crDeleted {
 				return ctrl.Result{}, cache.removeFinalizer()
 			}
-			// No need to requeue request here as the Infinispan watch ensures that a request is queued when the cluster is updated
 			return ctrl.Result{}, cache.update(func() error {
-				// Set CacheConditionReady to false in case the cluster was previously WellFormed
-				instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, "")
+				msg := fmt.Sprintf("Target Infinispan cluster %s not found", infinispan.Name)
+				instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, msg)
 				return nil
 			})
 		}
@@ -217,13 +215,12 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 
 	// Cluster must be well formed
 	if !infinispan.IsWellFormed() {
-		reqLogger.Info(fmt.Sprintf("Infinispan cluster %s not well formed", infinispan.Name))
-		// No need to requeue request here as the Infinispan watch ensures that a request is queued when the cluster is updated
+		logger.Info("Infinispan cluster is not well formed", "cluster", infinispan.Name)
 		return ctrl.Result{}, nil
 	}
 
 	if infinispan.IsCache() {
-		reqLogger.Info("Ignoring Cache CR as cluster is marked as CacheService")
+		logger.V(1).Info("Ignoring Cache CR as cluster is marked as CacheService")
 		return ctrl.Result{}, nil
 	}
 
@@ -233,26 +230,27 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 			schemaInstance := &v2alpha1.Schema{}
 			if err := r.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: schemaRef.Name}, schemaInstance); err != nil {
 				if errors.IsNotFound(err) {
-					reqLogger.Info(fmt.Sprintf("Schema %s not found, requeuing", schemaRef.Name))
+					logger.V(1).Info("Schema not found", "schema", schemaRef.Name)
 					return ctrl.Result{Requeue: true}, cache.update(func() error {
-						instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, fmt.Sprintf("Schema %s not found", schemaRef.Name))
+						instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, fmt.Sprintf("Referenced Schema %s not found", schemaRef.Name))
 						return nil
 					})
 				}
 				return ctrl.Result{}, err
 			}
 			if schemaInstance.Spec.ClusterName != instance.Spec.ClusterName {
+				logger.V(1).Info("Referencing schema target cluster mismatch", "schema", schemaRef.Name)
+
 				msg := fmt.Sprintf("Schema %s targets cluster %s, not %s", schemaRef.Name, schemaInstance.Spec.ClusterName, instance.Spec.ClusterName)
-				reqLogger.Info(msg)
 				return ctrl.Result{}, cache.update(func() error {
 					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, msg)
 					return nil
 				})
 			}
 			if schemaInstance.GetCondition(v2alpha1.ConditionReady).Status != metav1.ConditionTrue {
-				reqLogger.Info(fmt.Sprintf("Schema %s not ready, requeuing", schemaRef.Name))
+				logger.Info("Schema CR is not ready", "schema", schemaRef.Name)
 				return ctrl.Result{Requeue: true}, cache.update(func() error {
-					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, fmt.Sprintf("Schema %s not ready", schemaRef.Name))
+					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, fmt.Sprintf("Schema is %s not ready", schemaRef.Name))
 					return nil
 				})
 			}
@@ -261,7 +259,7 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 
 	ispnClient, err := NewInfinispan(ctx, infinispan, r.versionManager, r.kubernetes)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to create Infinispan client: %w", err)
+		return ctrl.Result{}, fmt.Errorf("create Infinispan client: %w", err)
 	}
 	cache.ispnClient = ispnClient
 
@@ -272,6 +270,7 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 			if err := ispnClient.Cache(cacheName).Delete(); err != nil {
 				return ctrl.Result{}, err
 			}
+			logger.Info("Removed cache from server", "cache", cacheName)
 			return ctrl.Result{}, cache.removeFinalizer()
 		}
 		return ctrl.Result{}, nil
@@ -295,6 +294,7 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 		// Add finalizer so that the Cache is removed on the server when the Cache CR is deleted
 		if !controllerutil.ContainsFinalizer(instance, constants.InfinispanFinalizer) {
 			controllerutil.AddFinalizer(instance, constants.InfinispanFinalizer)
+			logger.V(1).Info("Added finalizer")
 		}
 		return nil
 	})
@@ -323,6 +323,7 @@ func (r *cacheRequest) removeFinalizer() error {
 	if controllerutil.ContainsFinalizer(r.cache, constants.InfinispanFinalizer) {
 		return r.update(func() error {
 			controllerutil.RemoveFinalizer(r.cache, constants.InfinispanFinalizer)
+			r.logger.V(1).Info("Removed finalizer")
 			return nil
 		})
 	}
@@ -335,14 +336,12 @@ func (r *cacheRequest) ispnCreateOrUpdate() (*ctrl.Result, error) {
 
 	cacheExists, err := cacheClient.Exists()
 	if err != nil {
-		err := fmt.Errorf("unable to determine if cache exists: %w", err)
-		r.reqLogger.Error(err, "")
-		return &ctrl.Result{}, err
+		return &ctrl.Result{}, fmt.Errorf("determine if cache exists: %w", err)
 	}
 
 	err = r.reconcileDataGrid(cacheExists, cacheClient)
 	if err != nil {
-		return &ctrl.Result{Requeue: true}, err
+		return &ctrl.Result{}, err
 	}
 	return nil, nil
 }
@@ -351,7 +350,7 @@ func (r *cacheRequest) reconcileDataGrid(cacheExists bool, cache api.Cache) erro
 	spec := r.cache.Spec
 
 	if spec.Template == "" && spec.TemplateName == "" {
-		return fmt.Errorf("unable to reconcile Cache as both 'spec.template' and 'spec.templateName' are undefined")
+		return fmt.Errorf("'spec.template' and 'spec.templateName' are undefined")
 	}
 
 	if cacheExists {
@@ -361,30 +360,32 @@ func (r *cacheRequest) reconcileDataGrid(cacheExists bool, cache api.Cache) erro
 
 		serverConfig, err := cache.Config(mime.ApplicationJson)
 		if err != nil {
-			return fmt.Errorf("unable to retrieve existing cache configuration: %w", err)
+			return fmt.Errorf("retrieve existing cache configuration: %w", err)
 		}
 
 		configUpdated, err := configChanged(serverConfig, spec.Template, r.infinispan, r.ispnClient.Caches(), r.versionManager)
 		if err != nil {
-			return fmt.Errorf("unable to determine if configuration has changed: %w", err)
+			return fmt.Errorf("determine if configuration has changed: %w", err)
 		}
 		if !configUpdated {
-			r.log.Info("configuration has not changed, ignoring update")
+			r.logger.V(1).Info("Configuration has not changed, ignoring update")
 			return nil
 		}
 
+		// Retain strategy
 		if spec.Updates.Strategy == v2alpha1.CacheUpdateRetain {
 			// Only update the cache if possible at runtime, otherwise set Ready=false.
 			if err := cache.UpdateConfig(spec.Template, mime.GuessMarkup(spec.Template)); err != nil {
-				return fmt.Errorf("unable to update cache template at runtime: %w", err)
+				return fmt.Errorf("update cache template at runtime: %w", err)
 			}
+			r.logger.Info("Updated cache configuration", "cache", r.cache.GetCacheName())
 			return nil
 		}
 
 		// Recreate strategy
 		// Update the cache configuration at runtime if possible, retaining data, otherwise delete
 		if err := cache.UpdateConfig(spec.Template, mime.GuessMarkup(spec.Template)); err != nil {
-			r.log.Info("unable to update cache template at runtime, recreating", "error", err)
+			r.logger.Info("Unable to update cache template at runtime, recreating", "reason", err.Error())
 
 			// Add an annotation to indicate to the ConfigListener that a remote-cache event should be expected for this CR
 			// Required in order to prevent the Cache CR that's being reconciled from being
@@ -396,16 +397,16 @@ func (r *cacheRequest) reconcileDataGrid(cacheExists bool, cache api.Cache) erro
 				return nil
 			})
 			if err != nil {
-				return fmt.Errorf("unable to add annotation on update '%s': %w", constants.ListenerControllerDelete, err)
+				return fmt.Errorf("add annotation on update '%s': %w", constants.ListenerControllerDelete, err)
 			}
 
 			cacheName := r.cache.GetCacheName()
 			if err := cache.Delete(); err != nil {
-				return fmt.Errorf("unable to delete existing cache '%s': %w", cacheName, err)
+				return fmt.Errorf("delete existing cache '%s': %w", cacheName, err)
 			}
 
 			if err := cache.Create(spec.Template, mime.GuessMarkup(spec.Template)); err != nil {
-				return fmt.Errorf("unable to create cache '%s': %w", cacheName, err)
+				return fmt.Errorf("create cache '%s': %w", cacheName, err)
 			}
 		}
 		return nil
@@ -414,16 +415,16 @@ func (r *cacheRequest) reconcileDataGrid(cacheExists bool, cache api.Cache) erro
 	var err error
 	if spec.TemplateName != "" {
 		if err = cache.CreateWithTemplate(spec.TemplateName); err != nil {
-			err = fmt.Errorf("unable to create cache with template name '%s': %w", spec.TemplateName, err)
+			err = fmt.Errorf("create cache with template name '%s': %w", spec.TemplateName, err)
 		}
 	} else {
 		if err = cache.Create(spec.Template, mime.GuessMarkup(spec.Template)); err != nil {
-			err = fmt.Errorf("unable to create cache with template: %w", err)
+			err = fmt.Errorf("create cache with template: %w", err)
 		}
 	}
 
-	if err != nil {
-		r.reqLogger.Error(err, "Unable to create Cache")
+	if err == nil {
+		r.logger.Info("Created cache", "cache", r.cache.GetCacheName())
 	}
 	return err
 }
