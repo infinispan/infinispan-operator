@@ -22,7 +22,8 @@ func main() {
 	}
 
 	zapOpts := zap.Options{
-		Encoder: getLogEncoder(),
+		Encoder:         getLogEncoder(),
+		StacktraceLevel: zapcore.PanicLevel,
 	}
 
 	// Set level only if the env var is set so using --zap-devel as an argument can still overwrite log level
