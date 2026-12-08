@@ -39,13 +39,17 @@ runs:
         restore-keys: |
           ${{ runner.os }}-operands-${{ steps.images.outputs.sha }}
 
-    # If cache is found, load all images from the single tar file
+    # If the cache restored a tar file, load all images from it. A
+    # restore-key hit does not set cache-hit, but it still extracts the
+    # tar into the workspace, so gate on the file rather than the
+    # cache-hit output or the images are never loaded.
     - name: Load cached Docker images
-      if: steps.cache-docker-images.outputs.cache-hit == 'true'
       shell: bash
       run: |
-        echo "Cache hit. Loading images from ${{ steps.images.outputs.tar }}"
-        gunzip -c ${{ steps.images.outputs.tar }} | docker load
+        if [ -f ${{ steps.images.outputs.tar }} ]; then
+          echo "Cache restored. Loading images from ${{ steps.images.outputs.tar }}"
+          gunzip -c ${{ steps.images.outputs.tar }} | docker load
+        fi
 
     # Pull any missing or updated images
     - name: Pull Docker images
@@ -69,7 +73,13 @@ runs:
       shell: bash
       run: docker images
 
-    # Clean up
+    # Clean up. Unlike the load step above, this stays gated on the exact
+    # cache-hit: on a restore-key hit the restored tar is still the payload
+    # that the actions/cache post step saves under this run's new key (the
+    # key embeds github.run_id precisely because caches cannot be updated),
+    # so removing the file on existence alone would delete it before the
+    # save. On an exact hit the post step skips the save ("not saving
+    # cache"), so the tar is only dead weight to delete.
     - name: Remove the tar file
       if: steps.cache-docker-images.outputs.cache-hit == 'true'
       shell: bash
