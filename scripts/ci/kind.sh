@@ -49,9 +49,19 @@ EOF
 # (the network may already be connected)
 docker network connect "kind" "${reg_name}" || true
 
-# Attempt to load the servers image to prevent them being pulled again
+# Attempt to load the servers image to prevent them being pulled again.
+# Import with ctr directly rather than kind load: both kind load
+# docker-image and kind load image-archive import with --all-platforms,
+# which fails under Docker's containerd image store whenever the image
+# index references platform or attestation manifests that were not pulled
+# locally (kubernetes-sigs/kind#3795). Importing without --all-platforms
+# loads only the platform present in the archive, which is the platform
+# the nodes run on.
 for img in ${SERVER_IMAGES}; do
-  kind load docker-image "${img}" || true
+  for node in $(kind get nodes); do
+    docker save "${img}" | docker exec --privileged -i "${node}" \
+      ctr --namespace=k8s.io images import --digests - || true
+  done
 done
 
 # Document the local registry
