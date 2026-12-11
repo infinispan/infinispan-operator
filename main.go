@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 
 	"github.com/infinispan/infinispan-operator/controllers/constants"
@@ -22,7 +23,8 @@ func main() {
 	}
 
 	zapOpts := zap.Options{
-		Encoder: getLogEncoder(),
+		Encoder:         getLogEncoder(),
+		StacktraceLevel: zapcore.PanicLevel,
 	}
 
 	// Set level only if the env var is set so using --zap-devel as an argument can still overwrite log level
@@ -98,7 +100,87 @@ func getLogEncoder() zapcore.Encoder {
 		return zapcore.NewJSONEncoder(encoderConfig)
 	}
 
-	// Default to Console
+	// Default to Console. Wrap it to drop redundant controller-runtime context fields and truncate the
+	// reconcileID, keeping development logs readable. JSON output above keeps the full field set.
 	encoderConfig.EncodeLevel = zapcore.CapitalLevelEncoder
-	return zapcore.NewConsoleEncoder(encoderConfig)
+	return &consoleFieldTrimmer{Encoder: zapcore.NewConsoleEncoder(encoderConfig)}
+}
+
+// consoleReconcileIDLen is the number of leading characters of the reconcileID retained in console output.
+// The full UUID is kept in JSON output.
+const consoleReconcileIDLen = 8
+
+// consoleFieldTrimmer wraps a zapcore.Encoder to make console (development) logs easier to read. It drops
+// low-value context fields that controller-runtime injects on every line and truncates the reconcileID:
+//
+//   - controllerGroup / controllerKind (and the webhook equivalents) are dropped
+//   - the reconcile-target reference (keyed by its Kind, e.g. "Infinispan": {name, namespace}) is dropped,
+//     as it duplicates the flat namespace/name fields
+//   - reconcileID is truncated to its first segment
+//
+// It is applied ONLY to the console encoder; JSON output (production) keeps the full field set so that log
+// aggregators can still filter/group on every field.
+//
+// WithValues fields are written into the encoder via the ObjectEncoder Add* methods when a derived logger is
+// constructed (not via EncodeEntry), so the trimming is done there. kindKey records the controllerKind /
+// webhookKind value as it passes through, so the matching Kind-keyed reference field can be dropped; it is
+// carried across Clone because controller-runtime derives a new logger (and clones the encoder) per
+// WithValues call.
+type consoleFieldTrimmer struct {
+	zapcore.Encoder
+	kindKey string
+}
+
+func (e *consoleFieldTrimmer) Clone() zapcore.Encoder {
+	return &consoleFieldTrimmer{Encoder: e.Encoder.Clone(), kindKey: e.kindKey}
+}
+
+func (e *consoleFieldTrimmer) AddString(key, value string) {
+	switch key {
+	case "controllerGroup", "webhookGroup":
+		return
+	case "controllerKind", "webhookKind":
+		e.kindKey = value // remember the Kind so its duplicate reference field can be dropped
+		return
+	case "reconcileID":
+		value = truncateReconcileID(value)
+	}
+	if e.dropsKindRef(key) {
+		return
+	}
+	e.Encoder.AddString(key, value)
+}
+
+func (e *consoleFieldTrimmer) AddReflected(key string, value interface{}) error {
+	if e.dropsKindRef(key) {
+		return nil
+	}
+	if key == "reconcileID" {
+		e.Encoder.AddString(key, truncateReconcileID(stringify(value)))
+		return nil
+	}
+	return e.Encoder.AddReflected(key, value)
+}
+
+func (e *consoleFieldTrimmer) dropsKindRef(key string) bool {
+	return e.kindKey != "" && key == e.kindKey
+}
+
+func truncateReconcileID(id string) string {
+	if len(id) > consoleReconcileIDLen {
+		return id[:consoleReconcileIDLen]
+	}
+	return id
+}
+
+// stringify renders a field value as a string, handling fmt.Stringer and named string types such as
+// k8s types.UID (which backs reconcileID and is logged as a reflected value).
+func stringify(v interface{}) string {
+	if s, ok := v.(fmt.Stringer); ok {
+		return s.String()
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.String {
+		return rv.String()
+	}
+	return fmt.Sprint(v)
 }

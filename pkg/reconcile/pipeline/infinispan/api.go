@@ -192,6 +192,7 @@ type ResourcesConfig struct {
 	InvalidateCache bool
 	RetryOnErr      bool
 	SkipEventRec    bool
+	SkipLog         bool
 }
 
 // IgnoreNotFound return nil when NotFound errors are present
@@ -214,6 +215,13 @@ func InvalidateCache(config *ResourcesConfig) {
 // Only applicable for Load and LoadGlobal functions
 func SkipEventRec(config *ResourcesConfig) {
 	config.SkipEventRec = true
+}
+
+// SkipLog suppresses the automatic "Created/Updated/Deleted resource" log emitted by
+// Create, CreateOrUpdate, CreateOrPatch and Delete. Use it at call sites that emit their
+// own, more descriptive, log message for the same operation.
+func SkipLog(config *ResourcesConfig) {
+	config.SkipLog = true
 }
 
 // ConfigFiles is used to hold all configuration required by the Operand in provisioned resources

@@ -294,7 +294,7 @@ func XSiteService(i *ispnv1.Infinispan, ctx pipeline.Context) {
 		_ = ctx.Resources().Delete(i.GetSiteServiceName(), &corev1.Service{}, pipeline.RetryOnErr, pipeline.IgnoreNotFound)
 		ok, err := ctx.Kubernetes().IsGroupVersionKindSupported(pipeline.RouteGVK)
 		if err != nil {
-			ctx.Log().Error(err, fmt.Sprintf("failed to check if GVK '%s' is supported", pipeline.RouteGVK))
+			ctx.Log().Error(err, "failed to check if GVK is supported", "gvk", pipeline.RouteGVK)
 			return
 		}
 		if ok {

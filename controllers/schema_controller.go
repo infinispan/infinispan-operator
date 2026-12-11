@@ -27,13 +27,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // SchemaReconciler reconciles a Schema object
 type SchemaReconciler struct {
 	client.Client
-	log            logr.Logger
 	scheme         *runtime.Scheme
 	kubernetes     *kube.Kubernetes
 	eventRec       record.EventRecorder
@@ -55,13 +55,14 @@ type schemaRequest struct {
 	schema     *v2alpha1.Schema
 	infinispan *v1.Infinispan
 	ispnClient api.Infinispan
-	reqLogger  logr.Logger
+	logger     logr.Logger
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SchemaReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) (err error) {
+	setupLog := ctrl.Log.WithName("controllers").WithName("Schema")
+
 	r.Client = mgr.GetClient()
-	r.log = ctrl.Log.WithName("controllers").WithName("Schema")
 	r.scheme = mgr.GetScheme()
 	r.kubernetes = kube.NewKubernetesFromController(mgr)
 	r.eventRec = mgr.GetEventRecorderFor("schema-controller")
@@ -91,7 +92,7 @@ func (r *SchemaReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manage
 				var requests []reconcile.Request
 				schemaList := &v2alpha1.SchemaList{}
 				if err := r.kubernetes.ResourcesListByField(a.GetNamespace(), "spec.clusterName", a.GetName(), schemaList, watchCtx); err != nil {
-					r.log.Error(err, "watches failed to list Schema CRs")
+					setupLog.Error(err, "watches failed to list Schema CRs")
 				}
 
 				for _, item := range schemaList.Items {
@@ -118,15 +119,13 @@ func (r *SchemaReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manage
 // +kubebuilder:rbac:groups=infinispan.org,namespace=infinispan-operator-system,resources=schemas;schemas/status;schemas/finalizers,verbs=get;list;watch;create;update;patch;delete
 
 func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
-	reqLogger := r.log.WithValues("Request.Namespace", request.Namespace, "Request.Name", request.Name)
-	reqLogger.Info("+++++ Reconciling Schema.")
-	defer reqLogger.Info("----- End Reconciling Schema.")
+	logger := log.FromContext(ctx)
 
 	// Fetch the Schema instance
 	instance := &v2alpha1.Schema{}
 	if err := r.Get(ctx, request.NamespacedName, instance); err != nil {
 		if errors.IsNotFound(err) {
-			reqLogger.Info("Schema resource not found. Ignoring.")
+			// Requested Schema does not exist. Nothing to do.
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -138,33 +137,34 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		ctx:              ctx,
 		schema:           instance,
 		infinispan:       infinispan,
-		reqLogger:        reqLogger,
+		logger:           logger,
 	}
 
+	// Schema has been removed from the cluster and ConfigListener marked the Schema CR for removal
 	if s.markedForDeletion() {
-		reqLogger.Info("Schema CR marked for deletion. Attempting to remove.")
+		logger.V(1).Info("Removing Schema CR marked for deletion by ConfigListener")
 		if err := s.removeFinalizer(); err != nil {
 			if errors.IsNotFound(err) {
-				reqLogger.Info("Unable to remove Finalizer as Schema CR not found.")
+				logger.V(1).Info("Schema CR already deleted")
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
 		}
 		if err := s.kubernetes.Client.Delete(ctx, instance); err != nil {
 			if errors.IsNotFound(err) {
-				reqLogger.Info("Schema CR does not exist, nothing todo.")
+				logger.V(1).Info("Schema CR already deleted")
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
 		}
-		reqLogger.Info("Schema CR Removed.")
+		logger.Info("Removed Schema CR")
 		return ctrl.Result{}, nil
 	}
 
 	crDeleted := instance.GetDeletionTimestamp() != nil
 
 	if !crDeleted {
-		if paused, err := HandleReconciliationPause(ctx, instance, r.Client, r.eventRec, reqLogger); err != nil || paused {
+		if paused, err := HandleReconciliationPause(ctx, instance, r.Client, r.eventRec, logger); err != nil || paused {
 			return ctrl.Result{}, err
 		}
 	}
@@ -172,12 +172,14 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	// Fetch the Infinispan cluster
 	if err := r.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: instance.Spec.ClusterName}, infinispan); err != nil {
 		if errors.IsNotFound(err) {
-			reqLogger.Error(err, fmt.Sprintf("Infinispan cluster %s not found", instance.Spec.ClusterName))
+			logger.V(1).Info("Infinispan not found", "cluster", infinispan.Name)
+			// Target cluster does not exist, remove the finalizer preventing schema removal and set the ready condition to false
 			if crDeleted {
 				return ctrl.Result{}, s.removeFinalizer()
 			}
 			return ctrl.Result{}, s.update(func() error {
-				instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, "")
+				msg := fmt.Sprintf("Target Infinispan cluster %s not found", infinispan.Name)
+				instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, msg)
 				return nil
 			})
 		}
@@ -186,14 +188,14 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 
 	// Cluster must be well formed
 	if !infinispan.IsWellFormed() {
-		reqLogger.Info(fmt.Sprintf("Infinispan cluster %s not well formed", infinispan.Name))
+		logger.Info("Infinispan cluster is not well formed", "cluster", infinispan.Name)
 		return ctrl.Result{}, nil
 	}
 
 	// Bidirectional sync requires operand >= 16.1 and ConfigListener enabled
 	operand, err := r.versionManager.WithRef(infinispan.Spec.Version)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to resolve operand version: %w", err)
+		return ctrl.Result{}, fmt.Errorf("resolve operand version: %w", err)
 	}
 	bidirectionalSync := operand.UpstreamVersion.GTE(constants.MinVersionSchemaReconciliation) && infinispan.IsConfigListenerEnabled()
 	if !bidirectionalSync {
@@ -204,7 +206,6 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		} else {
 			msg = "Bidirectional sync requires the ConfigListener to be enabled. Schema changes on the server will not be detected."
 		}
-		reqLogger.Info(msg)
 		if err := s.update(func() error {
 			instance.SetCondition(v2alpha1.ConditionBidirectionalSync, metav1.ConditionFalse, msg)
 			return nil
@@ -215,7 +216,7 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 
 	ispnClient, err := NewInfinispan(ctx, infinispan, r.versionManager, r.kubernetes)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to create Infinispan client: %w", err)
+		return ctrl.Result{}, fmt.Errorf("create Infinispan client: %w", err)
 	}
 	s.ispnClient = ispnClient
 
@@ -227,8 +228,9 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 				return ctrl.Result{}, err
 			}
 			if len(referencingCaches) > 0 {
+				logger.V(1).Info("Skipping removal, schema still referenced by Cache CRs", "referencingCaches", referencingCaches)
+
 				msg := fmt.Sprintf("Schema is referenced by Cache CRs: %s", referencingCaches)
-				reqLogger.Info(msg)
 				return ctrl.Result{}, s.update(func() error {
 					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, msg)
 					return nil
@@ -237,8 +239,9 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 
 			schemaName := instance.GetSchemaName()
 			if err := ispnClient.Schema(schemaName).Delete(); err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, fmt.Errorf("delete schema '%s' from the server: %w", schemaName, err)
 			}
+			logger.Info("Removed schema from the server")
 			return ctrl.Result{}, s.removeFinalizer()
 		}
 		return ctrl.Result{}, nil
@@ -247,22 +250,32 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	// Don't push to the Infinispan server for resources created by the ConfigListener
 	// When bidirectional sync is not available, always reconcile on server
 	if !bidirectionalSync || s.reconcileOnServer() {
-		if result, err := s.createOrUpdate(); result != nil {
-			if err != nil {
-				return *result, s.update(func() error {
-					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, err.Error())
-					return nil
-				})
-			}
-			return *result, err
+		validationErr, err := s.createOrUpdate()
+		if err != nil {
+			// Operational failure communicating with the server, requeue with backoff
+			return ctrl.Result{}, err
 		}
+		if validationErr != "" {
+			// The server rejected the schema content, surface to the user and stop as a retry won't help
+			logger.V(1).Info("Schema rejected by the server", "error", validationErr)
+			return ctrl.Result{}, s.update(func() error {
+				instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, validationErr)
+				return nil
+			})
+		}
+		logger.Info("Created/Updated schema on the server")
 	}
 
 	// Always verify schema status on the server (the Operator is the sole owner of status)
-	if err := s.checkSchemaStatus(); err != nil {
-		reqLogger.Error(err, "Schema has server-side errors")
+	validationErr, err := s.checkSchemaStatus()
+	if err != nil {
+		// Operational failure retrieving the schema status, requeue with backoff
+		return ctrl.Result{}, err
+	}
+	if validationErr != "" {
+		logger.V(1).Info("Schema has server-side errors", "error", validationErr)
 		return ctrl.Result{}, s.update(func() error {
-			instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, err.Error())
+			instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, validationErr)
 			if !controllerutil.ContainsFinalizer(instance, constants.InfinispanFinalizer) {
 				controllerutil.AddFinalizer(instance, constants.InfinispanFinalizer)
 			}
@@ -304,7 +317,7 @@ func (r *schemaRequest) markedForDeletion() bool {
 func (r *schemaRequest) findReferencingCaches() ([]string, error) {
 	cacheList := &v2alpha1.CacheList{}
 	if err := r.List(r.ctx, cacheList, &client.ListOptions{Namespace: r.schema.Namespace}); err != nil {
-		return nil, fmt.Errorf("unable to list Cache CRs: %w", err)
+		return nil, fmt.Errorf("list Cache CRs: %w", err)
 	}
 	var names []string
 	for _, c := range cacheList.Items {
@@ -318,46 +331,51 @@ func (r *schemaRequest) findReferencingCaches() ([]string, error) {
 func (r *schemaRequest) removeFinalizer() error {
 	if controllerutil.ContainsFinalizer(r.schema, constants.InfinispanFinalizer) {
 		return r.update(func() error {
-			controllerutil.RemoveFinalizer(r.schema, constants.InfinispanFinalizer)
+			removed := controllerutil.RemoveFinalizer(r.schema, constants.InfinispanFinalizer)
+			if removed {
+				r.logger.V(1).Info("Removed finalizer from the Schema CR")
+			}
 			return nil
 		})
 	}
 	return nil
 }
 
-func (r *schemaRequest) createOrUpdate() (*ctrl.Result, error) {
+// createOrUpdate pushes the schema to the server.
+// A non-empty validationErr means the server rejected the schema content (user-fixable,
+// not retryable); err is reserved for operational failures communicating with the server (retryable).
+func (r *schemaRequest) createOrUpdate() (validationErr string, err error) {
 	schemaName := r.schema.GetSchemaName()
 	schemaClient := r.ispnClient.Schema(schemaName)
 
 	// Use PUT to create or update the schema
 	response, err := schemaClient.CreateOrUpdate(r.schema.Spec.Schema)
 	if err != nil {
-		err = fmt.Errorf("unable to create or update schema '%s': %w", schemaName, err)
-		r.reqLogger.Error(err, "")
-		return &ctrl.Result{Requeue: true}, err
+		return "", fmt.Errorf("create or update schema '%s': %w", schemaName, err)
 	}
 
 	if response.Error != nil {
-		err = fmt.Errorf("'%s', %s", response.Error.Message, response.Error.Cause)
-		r.reqLogger.Error(err, "Schema validation error")
-		return &ctrl.Result{}, err
+		return fmt.Sprintf("'%s', %s", response.Error.Message, response.Error.Cause), nil
 	}
 
-	return nil, nil
+	return "", nil
 }
 
-func (r *schemaRequest) checkSchemaStatus() error {
+// checkSchemaStatus queries the server for the schema's status.
+// A non-empty validationErr means the schema exists on the server but is invalid (user-fixable,
+// not retryable); err is reserved for operational failures querying the server (retryable).
+func (r *schemaRequest) checkSchemaStatus() (validationErr string, err error) {
 	schemaName := r.schema.GetSchemaName()
 	schemas, err := r.ispnClient.Schemas().Names()
 	if err != nil {
-		return fmt.Errorf("unable to verify schema '%s' status: %w", schemaName, err)
+		return "", fmt.Errorf("verify schema '%s' status: %w", schemaName, err)
 	}
 	for _, s := range schemas {
 		if s.Name == schemaName && s.Error != nil {
-			return fmt.Errorf("'%s', %s", s.Error.Message, s.Error.Cause)
+			return fmt.Sprintf("'%s', %s", s.Error.Message, s.Error.Cause), nil
 		}
 	}
-	return nil
+	return "", nil
 }
 
 // SchemaListener methods for SSE event handling
@@ -585,7 +603,7 @@ func updateSchema(s *v2alpha1.Schema, ctx context.Context, client client.Client,
 		return mutate()
 	})
 	if err != nil {
-		return fmt.Errorf("unable to update schema %s: %w", s.Name, err)
+		return fmt.Errorf("update schema %s: %w", s.Name, err)
 	}
 	return nil
 }
