@@ -55,7 +55,7 @@ func ConsoleUrl(i *ispnv1.Infinispan, ctx pipeline.Context) {
 					ctx.RequeueAfter(consts.DefaultWaitOnCluster, nil)
 					return
 				}
-				log.Info("LoadBalancer address not ready yet. Waiting on value in reconcile loop")
+				log.V(1).Info("LoadBalancer address not ready yet")
 				ctx.RequeueAfter(consts.DefaultWaitOnCluster, nil)
 				return
 			}
@@ -78,6 +78,7 @@ func ConsoleUrl(i *ispnv1.Infinispan, ctx pipeline.Context) {
 		}
 	}
 
+	previousUrl := i.Status.ConsoleUrl
 	_ = ctx.UpdateInfinispan(func() {
 		if exposeAddress == "" {
 			i.Status.ConsoleUrl = nil
@@ -85,4 +86,8 @@ func ConsoleUrl(i *ispnv1.Infinispan, ctx pipeline.Context) {
 			i.Status.ConsoleUrl = ptr.To(fmt.Sprintf("%s://%s/console", i.GetEndpointScheme(), exposeAddress))
 		}
 	})
+	// Only log on an actual change, otherwise this fires every reconcile once the URL is set.
+	if i.Status.ConsoleUrl != nil && (previousUrl == nil || *previousUrl != *i.Status.ConsoleUrl) {
+		ctx.Log().V(1).Info("Updated console URL in status", "url", *i.Status.ConsoleUrl)
+	}
 }
