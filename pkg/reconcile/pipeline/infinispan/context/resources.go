@@ -30,6 +30,9 @@ func (r resources) Create(obj client.Object, setControllerRef bool, opts ...func
 		}
 	}
 	err := r.Client.Create(r.ctx, obj)
+	if err == nil {
+		r.logResourceOp(obj, "Created resource", opts...)
+	}
 	return r.createOrMutateErr(err, opts...)
 }
 
@@ -45,7 +48,11 @@ func (r resources) CreateOrUpdate(obj client.Object, setControllerRef bool, muta
 		}
 		return nil
 	})
-	return pipeline.OperationResult(res), r.createOrMutateErr(err, opts...)
+	result := pipeline.OperationResult(res)
+	if err == nil {
+		r.logOperationResult(obj, result, opts...)
+	}
+	return result, r.createOrMutateErr(err, opts...)
 }
 
 func (r resources) CreateOrPatch(obj client.Object, setControllerRef bool, mutate func() error, opts ...func(config *pipeline.ResourcesConfig)) (pipeline.OperationResult, error) {
@@ -60,7 +67,11 @@ func (r resources) CreateOrPatch(obj client.Object, setControllerRef bool, mutat
 		}
 		return nil
 	})
-	return pipeline.OperationResult(res), r.createOrMutateErr(err, opts...)
+	result := pipeline.OperationResult(res)
+	if err == nil {
+		r.logOperationResult(obj, result, opts...)
+	}
+	return result, r.createOrMutateErr(err, opts...)
 }
 
 func (r resources) createOrMutateErr(err error, opts ...func(config *pipeline.ResourcesConfig)) error {
@@ -83,6 +94,11 @@ func (r resources) Delete(name string, obj client.Object, opts ...func(config *p
 	obj.SetName(name)
 	obj.SetNamespace(r.infinispan.Namespace)
 	err := r.Client.Delete(r.ctx, obj)
+	// A nil error means the resource actually existed and was deleted. NotFound (ignored below) means there was
+	// nothing to delete, so we deliberately don't log a no-op as if a deletion occurred.
+	if err == nil {
+		r.logResourceOp(obj, "Deleted resource", opts...)
+	}
 	return r.createOrMutateErr(err, append(opts, pipeline.IgnoreNotFound)...)
 }
 
@@ -132,9 +148,10 @@ func (r resources) load(name string, obj client.Object, load func() error, opts 
 		}
 
 		if isNotFound && !config.SkipEventRec {
-			msg := fmt.Sprintf("%s resource '%s' not ready", reflect.TypeOf(obj).Elem().Name(), name)
-			r.Log().Info(msg)
-			r.EventRecorder().Event(r.infinispan, corev1.EventTypeWarning, "ResourceNotReady", msg)
+			kind := reflect.TypeOf(obj).Elem().Name()
+			r.Log().V(1).Info("Resource not ready", "kind", kind, "resource", name)
+			r.EventRecorder().Event(r.infinispan, corev1.EventTypeNormal, "ResourceNotReady",
+				fmt.Sprintf("%s resource '%s' not ready", kind, name))
 		}
 		return err
 	}
@@ -174,4 +191,36 @@ func resourcesConfig(opts ...func(config *pipeline.ResourcesConfig)) *pipeline.R
 		opt(config)
 	}
 	return config
+}
+
+// logOperationResult emits a uniform log line for the outcome of a CreateOrUpdate/CreateOrPatch call.
+// Unchanged results are not logged.
+func (r resources) logOperationResult(obj client.Object, result pipeline.OperationResult, opts ...func(config *pipeline.ResourcesConfig)) {
+	switch result {
+	case pipeline.OperationResultCreated:
+		r.logResourceOp(obj, "Created resource", opts...)
+	case pipeline.OperationResultUpdated, pipeline.OperationResultUpdatedStatus, pipeline.OperationResultUpdatedStatusOnly:
+		r.logResourceOp(obj, "Updated resource", opts...)
+	}
+}
+
+// logResourceOp emits a uniform V(1) log line for a resource mutation, tagged with the resource kind and
+// name. Call sites that emit their own, more descriptive, message should pass pipeline.SkipLog.
+func (r resources) logResourceOp(obj client.Object, msg string, opts ...func(config *pipeline.ResourcesConfig)) {
+	if resourcesConfig(opts...).SkipLog {
+		return
+	}
+	// Use "resource" rather than "name" for the resource name: log.FromContext already injects a "name" field
+	// (the reconcile request name).
+	r.Log().V(1).Info(msg, "kind", resourceKind(obj), "resource", obj.GetName())
+}
+
+// resourceKind returns the Go type name of the object (e.g. "Service", "ConfigMap"), which matches the
+// Kubernetes Kind for the resources provisioned by the Operator and avoids relying on TypeMeta being set.
+func resourceKind(obj client.Object) string {
+	t := reflect.TypeOf(obj)
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Name()
 }
