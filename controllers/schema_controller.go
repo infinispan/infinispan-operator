@@ -272,6 +272,10 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 
 	err = s.update(func() error {
 		instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionTrue, "")
+		// Remove a listener-generation annotation inherited from a previous incarnation of the CR
+		if hasStaleListenerGeneration(instance) {
+			delete(instance.Annotations, constants.ListenerAnnotationGeneration)
+		}
 		if bidirectionalSync {
 			instance.SetCondition(v2alpha1.ConditionBidirectionalSync, metav1.ConditionTrue, "")
 		}
@@ -289,11 +293,7 @@ func (r *schemaRequest) update(mutate func() error) error {
 
 // Determine if reconciliation was triggered by the ConfigListener
 func (r *schemaRequest) reconcileOnServer() bool {
-	if val, exists := r.schema.Annotations[constants.ListenerAnnotationGeneration]; exists {
-		generation, _ := strconv.ParseInt(val, 10, 64)
-		return generation < r.schema.GetGeneration()
-	}
-	return true
+	return reconcileOnServer(r.schema)
 }
 
 func (r *schemaRequest) markedForDeletion() bool {
