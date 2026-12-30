@@ -190,12 +190,15 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 	// Add the "retain" update strategy for Cache CRs created with an older Operator version
 	if !crDeleted && (instance.Spec.Updates == nil || instance.Spec.Updates.Strategy == "") {
 		reqLogger.Info("Cache CR created with older operator version, adding update strategy to maintain previous controller behaviour", "strategy", v2alpha1.CacheUpdateRetain)
-		return ctrl.Result{Requeue: true}, cache.update(func() error {
+		if err := cache.update(func() error {
 			instance.Spec.Updates = &v2alpha1.CacheUpdateSpec{
 				Strategy: v2alpha1.CacheUpdateRetain,
 			}
 			return nil
-		})
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Fetch the Infinispan cluster
@@ -234,10 +237,13 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 			if err := r.Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: schemaRef.Name}, schemaInstance); err != nil {
 				if errors.IsNotFound(err) {
 					reqLogger.Info(fmt.Sprintf("Schema %s not found, requeuing", schemaRef.Name))
-					return ctrl.Result{Requeue: true}, cache.update(func() error {
+					if err := cache.update(func() error {
 						instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, fmt.Sprintf("Schema %s not found", schemaRef.Name))
 						return nil
-					})
+					}); err != nil {
+						return ctrl.Result{}, err
+					}
+					return ctrl.Result{Requeue: true}, nil
 				}
 				return ctrl.Result{}, err
 			}
@@ -251,10 +257,13 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 			}
 			if schemaInstance.GetCondition(v2alpha1.ConditionReady).Status != metav1.ConditionTrue {
 				reqLogger.Info(fmt.Sprintf("Schema %s not ready, requeuing", schemaRef.Name))
-				return ctrl.Result{Requeue: true}, cache.update(func() error {
+				if err := cache.update(func() error {
 					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, fmt.Sprintf("Schema %s not ready", schemaRef.Name))
 					return nil
-				})
+				}); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{Requeue: true}, nil
 			}
 		}
 	}
@@ -281,10 +290,13 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 	if cache.reconcileOnServer() {
 		if result, err := cache.ispnCreateOrUpdate(); result != nil {
 			if err != nil {
-				return *result, cache.update(func() error {
+				if updateErr := cache.update(func() error {
 					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, err.Error())
 					return nil
-				})
+				}); updateErr != nil {
+					return ctrl.Result{}, updateErr
+				}
+				return *result, nil
 			}
 			return *result, err
 		}
