@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/infinispan/infinispan-operator/pkg/infinispan/version"
 	"github.com/infinispan/infinispan-operator/pkg/reconcile/pipeline/infinispan"
@@ -249,5 +250,12 @@ func (r *InfinispanReconciler) Reconcile(ctx context.Context, ctrlRequest ctrl.R
 
 	retry, delay, err := pipeline.Process(ctx)
 	reqLogger.Info("Done", "requeue", retry, "requeueAfter", delay, "error", err)
-	return ctrl.Result{Requeue: retry, RequeueAfter: delay}, err
+	return reconcileResult(retry, delay, err)
+}
+
+func reconcileResult(retry bool, delay time.Duration, err error) (ctrl.Result, error) {
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{Requeue: retry, RequeueAfter: delay}, nil
 }

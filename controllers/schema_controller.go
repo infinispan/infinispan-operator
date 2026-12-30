@@ -249,10 +249,13 @@ func (r *SchemaReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	if !bidirectionalSync || s.reconcileOnServer() {
 		if result, err := s.createOrUpdate(); result != nil {
 			if err != nil {
-				return *result, s.update(func() error {
+				if updateErr := s.update(func() error {
 					instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionFalse, err.Error())
 					return nil
-				})
+				}); updateErr != nil {
+					return ctrl.Result{}, updateErr
+				}
+				return *result, nil
 			}
 			return *result, err
 		}
