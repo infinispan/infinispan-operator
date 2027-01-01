@@ -292,6 +292,10 @@ func (r *CacheReconciler) Reconcile(ctx context.Context, request ctrl.Request) (
 
 	err = cache.update(func() error {
 		instance.SetCondition(v2alpha1.ConditionReady, metav1.ConditionTrue, "")
+		// Remove a listener-generation annotation inherited from a previous incarnation of the CR
+		if hasStaleListenerGeneration(instance) {
+			delete(instance.Annotations, constants.ListenerAnnotationGeneration)
+		}
 		// Add finalizer so that the Cache is removed on the server when the Cache CR is deleted
 		if !controllerutil.ContainsFinalizer(instance, constants.InfinispanFinalizer) {
 			controllerutil.AddFinalizer(instance, constants.InfinispanFinalizer)
@@ -307,11 +311,7 @@ func (r *cacheRequest) update(mutate func() error) error {
 
 // Determine if reconciliation was triggered by the ConfigListener
 func (r *cacheRequest) reconcileOnServer() bool {
-	if val, exists := r.cache.Annotations[constants.ListenerAnnotationGeneration]; exists {
-		generation, _ := strconv.ParseInt(val, 10, 64)
-		return generation < r.cache.GetGeneration()
-	}
-	return true
+	return reconcileOnServer(r.cache)
 }
 
 func (r *cacheRequest) markedForDeletion() bool {
